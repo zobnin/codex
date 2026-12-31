@@ -55,6 +55,33 @@ fn split_progressive_preview_requires_intact_scans_and_enough_memory() {
 }
 
 #[test]
+fn sixel_sidebar_fits_the_pane_without_reserving_more_than_the_raster() {
+    let mut bytes = Vec::new();
+    JpegEncoder::new(&mut bytes)
+        .encode_image(&RgbImage::new(1152, 768))
+        .unwrap();
+    let mut preview = SidebarImage::decode(&bytes).unwrap();
+    for (width, height, expected_area, pixels) in [
+        (60, 26, Rect::new(3, 5, 60, 20), (600, 400)),
+        (80, 18, Rect::new(19, 3, 48, 16), (480, 320)),
+        (100, 34, Rect::new(14, 6, 77, 26), (768, 512)),
+    ] {
+        let area = Rect::new(3, 2, width, height);
+        let placement = preview
+            .paint(
+                area,
+                &mut Buffer::empty(area),
+                Some(ImageProtocol::Sixel),
+                Some((10, 20)),
+                |_, _| panic!("measured Sixel cells should support a preview"),
+            )
+            .unwrap();
+        assert_eq!(placement.area, expected_area);
+        assert_eq!(placement.image.pixels.dimensions(), pixels);
+    }
+}
+
+#[test]
 fn sidebar_sends_pixels_directly_even_on_file_based_terminals() {
     let mut bytes = Vec::new();
     JpegEncoder::new(&mut bytes)

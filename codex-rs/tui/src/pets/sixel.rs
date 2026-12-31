@@ -1,16 +1,15 @@
-//! Minimal Sixel encoder for pet sprites.
+//! Sixel encoder for pet sprites and terminal image previews.
 //!
-//! This is intentionally not a general-purpose Sixel implementation. Pet frames
-//! are already small RGBA images by the time they reach this module, so the
-//! encoder uses deterministic RGB332 color reduction and transparent pixels are
-//! simply omitted from the emitted color planes.
+//! Use deterministic RGB332 color reduction and omit transparent pixels.
+
+use std::io::Write;
 
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 
 const ST: &[u8] = b"\x1b\\";
-const SIXEL_BAND_HEIGHT: u32 = 6;
+const SIXEL_BAND_HEIGHT: usize = 6;
 const PALETTE_COLOR_COUNT: usize = 256;
 const TRANSPARENT_ALPHA_THRESHOLD: u8 = 128;
 const TRANSPARENT_BACKGROUND_DCS: &[u8] = b"\x1bP9;1;0q";
@@ -35,143 +34,76 @@ pub(crate) fn encode_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8
     output.extend_from_slice(TRANSPARENT_BACKGROUND_DCS);
     output.extend_from_slice(format!("\"1;1;{width};{height}").as_bytes());
     palette.write_definitions(&mut output);
-    write_pixels(&mut output, rgba, width, height, &palette)?;
+    write_pixels(&mut output, rgba, width as usize, &palette)?;
     output.extend_from_slice(ST);
     Ok(output)
 }
 
-fn write_pixels(
-    output: &mut Vec<u8>,
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-    palette: &Palette,
-) -> Result<()> {
-    let band_count = height.div_ceil(SIXEL_BAND_HEIGHT);
-    for band_index in 0..band_count {
-        let band_top = band_index * SIXEL_BAND_HEIGHT;
-        let colors = active_colors_for_band(rgba, width, height, band_top, palette)?;
-        for (position, color_index) in colors.iter().enumerate() {
-            output.extend_from_slice(format!("#{color_index}").as_bytes());
-            let mut run_char = None;
-            let mut run_len = 0usize;
-            for x in 0..width {
-                let data = sixel_data_for_column(rgba, width, height, band_top, x, *color_index)?;
-                push_run(&mut run_char, &mut run_len, output, data);
+fn write_pixels(output: &mut Vec<u8>, rgba: &[u8], width: usize, palette: &Palette) -> Result<()> {
+    // A Sixel column packs six vertical pixels into a bit mask per color.
+    // Collect only occupied columns in each plane, so a colorful preview
+    // does not require scanning the whole band once for every active color.
+    let mut planes: [Vec<(usize, u8)>; PALETTE_COLOR_COUNT] = std::array::from_fn(|_| Vec::new());
+    let pixels = rgba.as_chunks::<4>().0;
+    let mut bands = pixels
+        .chunks(width.saturating_mul(SIXEL_BAND_HEIGHT))
+        .peekable();
+    while let Some(band) = bands.next() {
+        for x in 0..width {
+            for (bit, &[r, g, b, a]) in band[x..].iter().step_by(width).enumerate() {
+                if a < TRANSPARENT_ALPHA_THRESHOLD {
+                    continue;
+                }
+                let plane = &mut planes[usize::from(rgb332_index(r, g, b))];
+                if let Some((last_x, mask)) = plane.last_mut()
+                    && *last_x == x
+                {
+                    *mask |= 1 << bit;
+                } else {
+                    plane.push((x, 1 << bit));
+                }
             }
-            flush_run(&mut run_char, &mut run_len, output);
-            if position + 1 < colors.len() {
+        }
+
+        let mut painted = false;
+        for index in palette.indices() {
+            let plane = &mut planes[usize::from(index)];
+            if plane.is_empty() {
+                continue;
+            }
+            if painted {
                 output.push(b'$');
             }
-        }
-
-        if band_index + 1 < band_count {
-            if colors.is_empty() {
-                output.push(b'-');
-            } else {
-                output.extend_from_slice(b"$-");
+            painted = true;
+            write!(output, "#{index}")?;
+            let mut column = 0;
+            for run in plane.chunk_by(|(x, mask), (next, other)| *x + 1 == *next && mask == other) {
+                let (x, mask) = run[0];
+                write_run(output, b'?', x - column)?;
+                write_run(output, b'?' + mask, run.len())?;
+                column = x + run.len();
             }
+            write_run(output, b'?', width - column)?;
+            plane.clear();
+        }
+        if bands.peek().is_some() {
+            if painted {
+                output.push(b'$');
+            }
+            output.push(b'-');
         }
     }
-
     Ok(())
 }
 
-fn active_colors_for_band(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-    band_top: u32,
-    palette: &Palette,
-) -> Result<Vec<u8>> {
-    let mut active = [false; PALETTE_COLOR_COUNT];
-    for y in band_top..height.min(band_top + SIXEL_BAND_HEIGHT) {
-        for x in 0..width {
-            if let Some(color_index) = color_index_at(rgba, width, x, y)? {
-                active[usize::from(color_index)] = true;
-            }
-        }
-    }
-
-    Ok(palette
-        .indices()
-        .filter(|color_index| active[usize::from(*color_index)])
-        .collect())
-}
-
-fn sixel_data_for_column(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-    band_top: u32,
-    x: u32,
-    color_index: u8,
-) -> Result<u8> {
-    let mut mask = 0u8;
-    for bit in 0..SIXEL_BAND_HEIGHT {
-        let y = band_top + bit;
-        if y >= height {
-            continue;
-        }
-
-        if color_index_at(rgba, width, x, y)? == Some(color_index) {
-            mask |= 1 << bit;
-        }
-    }
-
-    Ok(b'?' + mask)
-}
-
-fn color_index_at(rgba: &[u8], width: u32, x: u32, y: u32) -> Result<Option<u8>> {
-    let pixel_index = pixel_offset(width, x, y)?;
-    let alpha = rgba[pixel_index + 3];
-    if alpha < TRANSPARENT_ALPHA_THRESHOLD {
-        return Ok(None);
-    }
-
-    Ok(Some(rgb332_index(
-        rgba[pixel_index],
-        rgba[pixel_index + 1],
-        rgba[pixel_index + 2],
-    )))
-}
-
-fn push_run(run_char: &mut Option<u8>, run_len: &mut usize, output: &mut Vec<u8>, byte: u8) {
-    match *run_char {
-        Some(current) if current == byte => {
-            *run_len += 1;
-        }
-        _ => {
-            flush_run(run_char, run_len, output);
-            *run_char = Some(byte);
-            *run_len = 1;
-        }
-    }
-}
-
-fn flush_run(run_char: &mut Option<u8>, run_len: &mut usize, output: &mut Vec<u8>) {
-    let Some(byte) = run_char.take() else {
-        return;
-    };
-
-    if *run_len > 3 {
-        output.extend_from_slice(format!("!{}", *run_len).as_bytes());
+fn write_run(output: &mut Vec<u8>, byte: u8, len: usize) -> Result<()> {
+    if len > 3 {
+        write!(output, "!{len}")?;
         output.push(byte);
     } else {
-        output.extend(std::iter::repeat_n(byte, *run_len));
+        output.extend(std::iter::repeat_n(byte, len));
     }
-    *run_len = 0;
-}
-
-fn pixel_offset(width: u32, x: u32, y: u32) -> Result<usize> {
-    let pixel_index = u64::from(y)
-        .checked_mul(u64::from(width))
-        .and_then(|row| row.checked_add(u64::from(x)))
-        .context("sixel pixel index overflow")?;
-    let byte_index = pixel_index
-        .checked_mul(4)
-        .context("sixel byte index overflow")?;
-    usize::try_from(byte_index).context("sixel byte index does not fit usize")
+    Ok(())
 }
 
 fn pixel_count(width: u32, height: u32) -> Result<usize> {
@@ -290,6 +222,28 @@ mod tests {
             sixel,
             format!(
                 "{EXPECTED_TRANSPARENT_BACKGROUND_DCS}\"1;1;1;7#224;2;100;0;0#224~$-#224@\x1b\\"
+            )
+        );
+    }
+
+    #[test]
+    fn sparse_color_planes_preserve_gaps_and_reset_across_empty_bands() {
+        let mut rgba = [[0; 4]; 6 * 13];
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        for x in [0, 5] {
+            rgba[x] = red;
+            rgba[6 + x] = blue;
+            rgba[12 + x] = red;
+        }
+        rgba[12 * 6 + 2] = blue;
+
+        let sixel = encode_rgba(rgba.as_flattened(), /*width*/ 6, /*height*/ 13).unwrap();
+        assert_eq!(
+            String::from_utf8(sixel).unwrap(),
+            format!(
+                "{EXPECTED_TRANSPARENT_BACKGROUND_DCS}\"1;1;6;13#3;2;0;0;100#224;2;100;0;0\
+                 #3A!4?A$#224D!4?D$--#3??@???\x1b\\"
             )
         );
     }
