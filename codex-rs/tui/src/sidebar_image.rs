@@ -121,8 +121,10 @@ impl SidebarImage {
             other => other,
         };
         let (width, height) = self.source_size;
+        // Sixel paints physical pixels. Kitty can stretch the bounded raster to
+        // a larger placement, but Sixel must only reserve cells it can fill.
         let (max_width, max_height) = match protocol {
-            ImageProtocol::Sixel => (160, 80),
+            ImageProtocol::Sixel => (self.raster.width(), self.raster.height()),
             ImageProtocol::Kitty | ImageProtocol::KittyLocalFile => (width, height),
         };
         let scale = (f64::from((u32::from(body.width) * cw).min(max_width)) / f64::from(width))

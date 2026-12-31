@@ -125,27 +125,9 @@ impl PreparedImage {
             },
         };
         let (width, height) = preview.size;
-        let (columns, max_width, max_height) = match (protocol, kind) {
-            (ImageProtocol::Sixel, PreviewKind::Generated | PreviewKind::Inline) => {
-                // Fit the original 160 x 80 pixel budget to the source aspect ratio.
-                // The encoder scans each six-row band once per active color, so
-                // also bound width times band count (including a partial last band).
-                const PIXELS: u32 = 160 * 80;
-                const BAND_COLUMNS: u32 = 160 * 80_u32.div_ceil(6);
-                let height_at_budget =
-                    (u64::from(PIXELS) * u64::from(height) / u64::from(width)).isqrt() as u32;
-                let height = height_at_budget
-                    .clamp(1, 80)
-                    .min(height)
-                    .min(6 * cell_height);
-                let width = (PIXELS / height).min(BAND_COLUMNS / height.div_ceil(6));
-                (columns.min(48), width, height)
-            }
-            (ImageProtocol::Sixel, PreviewKind::Inspected) => {
-                (columns.min(48), 160, 80.min(6 * cell_height))
-            }
-            (_, PreviewKind::Inspected) => (columns.min(48), 384, 6 * cell_height),
-            (_, PreviewKind::Generated | PreviewKind::Inline) => {
+        let (columns, max_width, max_height) = match kind {
+            PreviewKind::Inspected => (columns.min(48), 384, 6 * cell_height),
+            PreviewKind::Generated | PreviewKind::Inline => {
                 let ratio = f64::from(width) / f64::from(height);
                 let max_width = if ratio >= 2.0 {
                     768
